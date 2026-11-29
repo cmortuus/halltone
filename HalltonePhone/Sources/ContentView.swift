@@ -52,6 +52,7 @@ struct ContentView: View {
                         Text("While you're listening, your Mac won't take your AirPods back when it plays something, and if moving them to this iPhone paused your video, it starts again by itself.")
                     }
                 }
+                phoneAudioSection
                 Section {
                     Toggle("Auto-connect on launch", isOn: $model.autoConnect)
                 }
@@ -120,6 +121,39 @@ struct ContentView: View {
             .alert("Error", isPresented: Binding(get: { model.errorText != nil }, set: { if !$0 { model.errorText = nil } })) {
                 Button("OK") { model.errorText = nil }
             } message: { Text(model.errorText ?? "") }
+        }
+    }
+
+    private var phoneAudioSection: some View {
+        Section {
+            Toggle("Play with iPhone audio", isOn: $model.playWithPhoneAudio)
+            if model.playWithPhoneAudio {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Computer while iPhone audio plays")
+                        Spacer()
+                        Text("\(Int((model.phoneAudioLevel * 100).rounded()))%")
+                            .foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    HStack(spacing: 12) {
+                        Image(systemName: "speaker.fill").foregroundStyle(.secondary)
+                        Slider(value: Binding(get: { Double(model.phoneAudioLevel) },
+                                              set: { model.phoneAudioLevel = Float($0) }), in: 0...1)
+                            .accessibilityLabel("Computer volume while iPhone audio plays")
+                        Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary)
+                    }
+                }
+                if model.isActive, model.phoneAudioPlaying {
+                    Label("iPhone audio playing", systemImage: "music.note")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        } footer: {
+            if model.playWithPhoneAudio {
+                Text("Music, videos and other apps on this iPhone play together with your computer. While they play, your computer drops to the level above (each computer keeps its own volume); the iPhone's volume buttons set both. Your headphone buttons and the lock screen may then control the iPhone's audio instead of your computer.")
+            } else {
+                Text("Off: playing music or a video on this iPhone pauses your computer's audio until it stops.")
+            }
         }
     }
 
