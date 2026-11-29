@@ -265,7 +265,7 @@ final class AppModel: ObservableObject {
         knownTailscale = defaults.dictionary(forKey: Key.knownTailscale) as? [String: String] ?? [:]
         keepHeadphones = defaults.object(forKey: Key.keepHeadphones) as? Bool ?? true
         // Before the first use of `self` below: every stored property must be set by then.
-        playWithPhoneAudio = defaults.object(forKey: Key.playWithPhoneAudio) as? Bool ?? false
+        playWithPhoneAudio = defaults.object(forKey: Key.playWithPhoneAudio) as? Bool ?? true
         phoneAudioLevel = (defaults.object(forKey: Key.phoneAudioLevel) as? NSNumber)?.floatValue ?? PhoneAudioBlend.defaultLevel
         manager.holdHeadphones = keepHeadphones
         blend = PhoneAudioBlend(enabled: playWithPhoneAudio, level: phoneAudioLevel)
