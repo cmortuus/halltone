@@ -154,6 +154,8 @@ final class AppModel: ObservableObject {
         static let knownAddresses = "knownAddresses"
         /// [Mac id: Tailscale IPv4]: from the TXT record, for reaching the Mac away from home.
         static let knownTailscale = "knownTailscale"
+        static let playWithPhoneAudio = "playWithPhoneAudio"
+        static let phoneAudioLevel = "phoneAudioLevel"
     }
 
     @Published private(set) var discovered: [MacEntry] = []
@@ -177,6 +179,28 @@ final class AppModel: ObservableObject {
             diag("keep headphones on iPhone: \(keepHeadphones)")
         }
     }
+    /// Let the iPhone's own audio (music, videos, other apps) play together with the computer's:
+    /// the session mixes with other apps, and the computer's mix drops to `phoneAudioLevel` while
+    /// something else plays. See `PhoneAudioBlend`.
+    @Published var playWithPhoneAudio: Bool {
+        didSet {
+            guard playWithPhoneAudio != oldValue else { return }
+            defaults.set(playWithPhoneAudio, forKey: Key.playWithPhoneAudio)
+            blend.enabled = playWithPhoneAudio
+            diag("play with iPhone audio: \(playWithPhoneAudio)")
+            applyPhoneAudioSetting()
+        }
+    }
+    /// 0...1, the computer's level while the iPhone's own audio plays (the amplitude is its square).
+    @Published var phoneAudioLevel: Float {
+        didSet {
+            defaults.set(phoneAudioLevel, forKey: Key.phoneAudioLevel)
+            blend.level = phoneAudioLevel
+            updatePhoneAudioGain()
+        }
+    }
+    /// The iPhone's own audio is playing (or was, within the last few seconds) and the setting is on.
+    @Published private(set) var phoneAudioPlaying = false
     @Published var pairingPrompt: MacEntry?
     @Published var pairingInput = ""
     @Published var pairingError: String?
@@ -231,6 +255,7 @@ final class AppModel: ObservableObject {
     /// Sources that were on at the last launch and haven't shown up on the network yet.
     private var autoConnectPending: Set<String> = []
     private var observers: [NSObjectProtocol] = []
+    private var blend = PhoneAudioBlend()
 
     init() {
         manager = SourceManager(bus: playback.bus, store: DefaultsSettingsStore(defaults),
@@ -239,7 +264,11 @@ final class AppModel: ObservableObject {
         knownAddresses = defaults.dictionary(forKey: Key.knownAddresses) as? [String: String] ?? [:]
         knownTailscale = defaults.dictionary(forKey: Key.knownTailscale) as? [String: String] ?? [:]
         keepHeadphones = defaults.object(forKey: Key.keepHeadphones) as? Bool ?? true
+        // Before the first use of `self` below: every stored property must be set by then.
+        playWithPhoneAudio = defaults.object(forKey: Key.playWithPhoneAudio) as? Bool ?? true
+        phoneAudioLevel = (defaults.object(forKey: Key.phoneAudioLevel) as? NSNumber)?.floatValue ?? PhoneAudioBlend.defaultLevel
         manager.holdHeadphones = keepHeadphones
+        blend = PhoneAudioBlend(enabled: playWithPhoneAudio, level: phoneAudioLevel)
         manager.deviceID = UIDevice.current.identifierForVendor?.uuidString
         if let data = defaults.data(forKey: Key.manual), let list = try? JSONDecoder().decode([MacEntry].self, from: data) {
             manual = list
@@ -281,12 +310,14 @@ final class AppModel: ObservableObject {
         refreshOutputLatency()
         updateProximity(for: source)
         syncNowPlayingRate()
+        updatePhoneAudioGain()
         guard let rt = runtimes[source.id], s.state.isActive, shouldLogStats(s, rt) else { return }
         let rssi = rt.proximity.rssi.map { String(Int($0)) } ?? "-"
         var line = "stats atMac=\(s.atMac) near=\(s.phoneNearMac.map(String.init) ?? "-") rssi=\(rssi) active=\(s.macUserActive.map(String.init) ?? "-") input=\(s.macInputRecent.map(String.init) ?? "-") buf=\(s.bufferMs)/\(s.targetMs) loss=\(s.lossPercent)% pps=\(s.packetsPerSecond) under=\(s.underruns) cb=\(s.callbackFrames) gap=\(s.arrivalGapMs) maxgap10s=\(s.maxArrivalGapMs10s) timergap10s=\(s.maxTimerGapMs10s) bg=\(UIApplication.shared.applicationState == .background) primed=\(s.jitterPrimed) resets=\(s.jitterResets) queued=\(s.queuedMs) handoff=\(s.handoffMs) muted=\(playback.muted) concealed=\(s.concealedFrames) late=\(s.lateFrames) lateConcealed=\(s.lateConcealedFrames) trimmed=\(s.trimmedFrames) stretched=\(s.stretchedFrames) wg=\(s.workgroupStatus.map(String.init) ?? "-") resendAsked=\(s.resendRequested) recovered=\(s.resendRecovered) engine=\(playback.engine.isRunning)"
         // Only when set: with one source at its defaults the line is what it always was.
         if source.config.volume != 1 { line += " vol=\(String(format: "%.2f", source.config.volume))" }
         if source.config.muted { line += " srcmuted=true" }
+        if playWithPhoneAudio { line += " phoneaudio=\(phoneAudioPlaying) mixgain=\(String(format: "%.2f", playback.bus.outputGain))" }
         sdiag(source, line)
     }
 
@@ -433,6 +464,7 @@ final class AppModel: ObservableObject {
         configureAudioSession()
         lastWantedGameBuffer = wantsGameBuffer
         activateAudioSession()
+        updatePhoneAudioGain()
         manager.connect(id: mac.id, name: mac.name, endpoint: mac.endpoint, pairingCode: code,
                         deviceName: UIDevice.current.name)
         refreshSources()
@@ -724,15 +756,40 @@ final class AppModel: ObservableObject {
     /// `mixable` while the headphones are away: iOS lets a backgrounded app reactivate a mixable
     /// session (not an exclusive one), and playing (silence) keeps the app running, so the Mac
     /// subscription and "keep headphones" hold survive until they come back.
+    /// With "Play with iPhone audio" on the session always mixes with other apps.
     private func configureAudioSession(mixable: Bool = false) {
         let s = AVAudioSession.sharedInstance()
+        let mix = PhoneAudioBlend.mixesWithOthers(enabled: playWithPhoneAudio, keepAlive: mixable)
         do {
-            try s.setCategory(.playback, mode: .default, options: mixable ? [.mixWithOthers] : [])
+            try s.setCategory(.playback, mode: .default, options: mix ? [.mixWithOthers] : [])
             try s.setPreferredSampleRate(Constants.sampleRate)
             try s.setPreferredIOBufferDuration(preferredIOBufferDuration)
         } catch {
             log.error("audio session config: \(error)")
         }
+    }
+
+    /// The setting changed: switch the session over now. While listening (and not paused or in a
+    /// call) the session is reactivated and the engine rebuilt, as after an interruption; turning
+    /// it off while other audio plays pauses that audio, as starting Halltone always did.
+    private func applyPhoneAudioSetting() {
+        updatePhoneAudioGain()
+        guard isActive, !paused, !calls.inCall else {
+            if !isActive { configureAudioSession() }
+            return
+        }
+        configureAudioSession()
+        rebuildEngine(reason: "play with iPhone audio \(playWithPhoneAudio ? "on" : "off")")
+    }
+
+    /// Lower the computer's mix while the iPhone's own audio plays (setting on), else leave it at 1.
+    private func updatePhoneAudioGain() {
+        let other = playWithPhoneAudio && AVAudioSession.sharedInstance().isOtherAudioPlaying
+        let gain = blend.gain(otherAudioPlaying: other, now: ProcessInfo.processInfo.systemUptime)
+        if phoneAudioPlaying != blend.phoneAudioRecent { phoneAudioPlaying = blend.phoneAudioRecent }
+        guard playback.bus.outputGain != gain else { return }
+        diag("computer mix level \(String(format: "%.2f", gain))\(playWithPhoneAudio ? " (iPhone audio \(blend.phoneAudioRecent ? "playing" : "quiet"))" : "")")
+        playback.bus.outputGain = gain
     }
 
     /// 5 ms normally; 2.5 ms (128 frames at 48 kHz) in Game mode. iOS decides what it grants
@@ -975,7 +1032,8 @@ final class AppModel: ObservableObject {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled, let self, self.paused else { return }
                 if recoverFromInterruption, self.pausedByInterruption, !self.calls.inCall,
-                   !AVAudioSession.sharedInstance().isOtherAudioPlaying, Self.outputIsPersonal {
+                   self.blend.mayResumeAfterInterruption(otherAudioPlaying: AVAudioSession.sharedInstance().isOtherAudioPlaying),
+                   Self.outputIsPersonal {
                     diag("interruption over (nothing else playing); resuming")
                     self.resume()
                     return

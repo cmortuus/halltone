@@ -69,6 +69,13 @@ public final class MixBus {
     private let outputLock = NSLock()
     private var outputUnit: UnsafeMutableRawPointer?
     private let generation = AtomicCounter()
+    private let outputGainBits = AtomicUInt64(UInt64(Float(1).bitPattern))
+    /// Render-thread-only: the gain the last callback ended on.
+    private var renderOutputGain: Float = 1
+
+    /// How long `outputGain` takes to travel the whole way between 0 and 1: a fader, not a step.
+    public static let outputGainFadeSeconds: Float = 0.25
+    private static let maxOutputGainStepPerFrame = 1 / (Float(Constants.sampleRate) * outputGainFadeSeconds)
 
     public init() {
         scratch = .allocate(capacity: scratchFrames * 2)
@@ -87,6 +94,14 @@ public final class MixBus {
 
     /// The output AudioUnit whose real-time workgroup the decode pumps join, and a counter that
     /// changes whenever it is replaced.
+    /// Amplitude applied to the whole mix, before the limiter (1 = untouched, bit for bit). Changes
+    /// fade over up to `outputGainFadeSeconds`. The phone sets it below 1 to sit the computer's
+    /// audio under the iPhone's own playback (see `PhoneAudioBlend`).
+    public var outputGain: Float {
+        get { Float(bitPattern: UInt32(truncatingIfNeeded: outputGainBits.load())) }
+        set { outputGainBits.store(UInt64(min(1, max(0, newValue)).bitPattern)) }
+    }
+
     public var outputAudioUnit: UnsafeMutableRawPointer? {
         outputLock.lock(); defer { outputLock.unlock() }
         return outputUnit
@@ -171,6 +186,8 @@ public final class MixBus {
             // "playing" or iOS suspends it in the background and the stream is lost.
             l.update(repeating: 0, count: n); r.update(repeating: 0, count: n)
             for c in channels where c.isAttached { c.renderedFrames.add(UInt64(n)) }
+            // Nothing is heard, so a new level can apply at once rather than fade in later.
+            renderOutputGain = outputGain
             return 0
         }
         l.update(repeating: 0, count: n); r.update(repeating: 0, count: n)
@@ -215,8 +232,25 @@ public final class MixBus {
             c.renderedFrames.add(UInt64(n))
             c.wake.signal()
         }
+        applyOutputGain(l, r, frames: n)
         SoftLimiter.process(l, count: n)
         SoftLimiter.process(r, count: n)
         return starvedCount
+    }
+
+    /// Scale the summed mix by `outputGain`, moving toward it at most the fade rate per frame.
+    private func applyOutputGain(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, frames n: Int) {
+        let want = outputGain
+        let from = renderOutputGain
+        guard from != 1 || want != 1 else { return }
+        let maxDelta = Self.maxOutputGainStepPerFrame * Float(n)
+        let to = abs(want - from) <= maxDelta ? want : from + (want > from ? maxDelta : -maxDelta)
+        renderOutputGain = to
+        if from == to {
+            for i in 0..<n { l[i] *= to; r[i] *= to }
+        } else {
+            let step = (to - from) / Float(n)
+            for i in 0..<n { let g = from + step * Float(i + 1); l[i] *= g; r[i] *= g }
+        }
     }
 }

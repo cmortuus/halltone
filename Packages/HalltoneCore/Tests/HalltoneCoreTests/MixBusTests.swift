@@ -201,4 +201,69 @@ struct MixBusTests {
         let fresh = render(bus, [(next, 0.25, 0.25)])
         #expect(fresh.l[64...].allSatisfy { abs($0 - 0.25) < 1e-6 })
     }
+
+    // MARK: - Output gain (the computer's level under the iPhone's own audio)
+
+    @Test func outputGainFadesInsteadOfStepping() throws {
+        let bus = MixBus()
+        let a = try #require(bus.claimChannel())
+        try a.attach()
+        bus.outputGain = 0
+        let first = render(bus, [(a, 0.4, 0.4)])
+        let perCallback = Float(128) / (Float(Constants.sampleRate) * MixBus.outputGainFadeSeconds)
+        #expect(first.l[0] < 0.4 && first.l[0] > 0.399, "starts from where it was")
+        #expect(abs(first.l[127] - 0.4 * (1 - perCallback)) < 1e-5, "moves only the fade rate's worth")
+        // A quarter second (at 128 frames per callback) later it is silent.
+        let callbacks = Int((Float(Constants.sampleRate) * MixBus.outputGainFadeSeconds / 128).rounded(.up))
+        var last = first
+        for _ in 0..<callbacks { last = render(bus, [(a, 0.4, 0.4)]) }
+        #expect(last.l.allSatisfy { $0 == 0 } && last.r.allSatisfy { $0 == 0 })
+        #expect(a.ring.availableToRead == 0, "the stream keeps being consumed underneath")
+    }
+
+    @Test func outputGainScalesTheSumBeforeTheLimiter() throws {
+        let bus = MixBus()
+        let a = try #require(bus.claimChannel()), b = try #require(bus.claimChannel())
+        try a.attach(); try b.attach()
+        bus.outputGain = 0.25
+        for _ in 0..<200 { _ = render(bus, [(a, 0.8, -0.8), (b, 0.8, -0.8)]) }
+        // 1.6 would be limited; a quarter of it (0.4) is under the knee, so it comes out as is.
+        let out = render(bus, [(a, 0.8, -0.8), (b, 0.8, -0.8)])
+        #expect(out.l.allSatisfy { abs($0 - 0.4) < 1e-6 })
+        #expect(out.r.allSatisfy { abs($0 - -0.4) < 1e-6 })
+    }
+
+    /// Back at 1 the mix is bit for bit what it is with the setting off.
+    @Test func outputGainBackAtOneIsUntouched() throws {
+        let bus = MixBus()
+        let a = try #require(bus.claimChannel())
+        try a.attach()
+        bus.outputGain = 0.5
+        for _ in 0..<50 { _ = render(bus, [(a, 0.7, -0.85)]) }
+        bus.outputGain = 1
+        for _ in 0..<50 { _ = render(bus, [(a, 0.7, -0.85)]) }
+        let out = render(bus, [(a, 0.7, -0.85)])
+        #expect(out.l.allSatisfy { $0 == 0.7 } && out.r.allSatisfy { $0 == -0.85 })
+    }
+
+    @Test func outputGainIsClamped() {
+        let bus = MixBus()
+        bus.outputGain = 2
+        #expect(bus.outputGain == 1)
+        bus.outputGain = -1
+        #expect(bus.outputGain == 0)
+    }
+
+    /// While muted nothing is heard, so a new level applies at once instead of fading in on unmute.
+    @Test func outputGainJumpsWhileMuted() throws {
+        let bus = MixBus()
+        let a = try #require(bus.claimChannel())
+        try a.attach()
+        bus.muted = true
+        bus.outputGain = 0.25
+        _ = render(bus, [])
+        bus.muted = false
+        let out = render(bus, [(a, 0.4, 0.4)])
+        #expect(out.l.allSatisfy { abs($0 - 0.1) < 1e-6 })
+    }
 }
