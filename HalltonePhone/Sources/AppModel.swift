@@ -264,9 +264,10 @@ final class AppModel: ObservableObject {
         knownAddresses = defaults.dictionary(forKey: Key.knownAddresses) as? [String: String] ?? [:]
         knownTailscale = defaults.dictionary(forKey: Key.knownTailscale) as? [String: String] ?? [:]
         keepHeadphones = defaults.object(forKey: Key.keepHeadphones) as? Bool ?? true
-        manager.holdHeadphones = keepHeadphones
+        // Before the first use of `self` below: every stored property must be set by then.
         playWithPhoneAudio = defaults.object(forKey: Key.playWithPhoneAudio) as? Bool ?? false
         phoneAudioLevel = (defaults.object(forKey: Key.phoneAudioLevel) as? NSNumber)?.floatValue ?? PhoneAudioBlend.defaultLevel
+        manager.holdHeadphones = keepHeadphones
         blend = PhoneAudioBlend(enabled: playWithPhoneAudio, level: phoneAudioLevel)
         manager.deviceID = UIDevice.current.identifierForVendor?.uuidString
         if let data = defaults.data(forKey: Key.manual), let list = try? JSONDecoder().decode([MacEntry].self, from: data) {
